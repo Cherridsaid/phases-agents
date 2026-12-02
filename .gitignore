@@ -8,3 +8,5 @@ build/
 skills-roots.json
 skills-roots.local.json
 *.egg-info/
+
+*.examples.local.json

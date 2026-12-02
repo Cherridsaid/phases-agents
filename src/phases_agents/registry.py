@@ -9,10 +9,13 @@ from typing import Any, NamedTuple
 
 from .skill_types import (
     DiscoveryReport,
+    ImportedSkill,
     SkillLoadRecord,
     SkillState,
     ValidatedSkill,
+    _discovery_imported,
     _discovery_skills,
+    _is_imported_skill,
     _is_validated_skill,
     canonical_skill_id,
 )
@@ -44,9 +47,21 @@ class _StoredSkill(NamedTuple):
     content: str
 
 
+class _StoredImported(NamedTuple):
+    """Etat prive d'un skill importe, stocke a part des skills valides."""
+
+    skill_id: str
+    canonical_id: str
+    package_ref: str
+    description: str
+    content: str
+
+
 class _RegistryState(NamedTuple):
     skills: tuple[_StoredSkill, ...]
     keys: tuple[str, ...]
+    imported: tuple[_StoredImported, ...] = ()
+    imported_keys: tuple[str, ...] = ()
 
 
 def _store_skill(skill: ValidatedSkill) -> _StoredSkill:
@@ -159,12 +174,34 @@ def _registry_capability():
         tuple[weakref.ReferenceType[SkillRegistry], _RegistryState],
     ] = {}
 
-    def create(skills: tuple[ValidatedSkill, ...]) -> SkillRegistry:
+    def create(skills: tuple[ValidatedSkill, ...],
+               imported: tuple[ImportedSkill, ...] = ()) -> SkillRegistry:
         registry = SkillRegistry(skills, _REGISTRY_CONSTRUCTOR_TOKEN)
         stored = tuple(_store_skill(skill) for skill in skills)
+        if (type(imported) is not tuple
+                or len(imported) > _MAX_REGISTRY_SKILLS
+                or any(not _is_imported_skill(skill) for skill in imported)):
+            raise TypeError("SkillRegistry exige des snapshots importes emis")
+        imported_keys = tuple(skill.canonical_id for skill in imported)
+        if (imported_keys != tuple(sorted(imported_keys))
+                or len(set(imported_keys)) != len(imported_keys)
+                or set(imported_keys) & {skill.canonical_id
+                                         for skill in stored}):
+            raise TypeError("SkillRegistry exige des identites uniques")
         state = _RegistryState(
             stored,
             tuple(skill.canonical_id for skill in stored),
+            tuple(
+                _StoredImported(
+                    skill.skill_id,
+                    skill.canonical_id,
+                    skill.package_ref,
+                    skill.description,
+                    skill.content,
+                )
+                for skill in imported
+            ),
+            imported_keys,
         )
         identifier = id(registry)
         reference = weakref.ref(
@@ -221,12 +258,16 @@ class RegistryListResult:
 
 @dataclass(frozen=True, slots=True)
 class RegistryLookupResult:
+    """`skill` : copie validee ; `imported` : copie importee, non validee."""
+
     skill: ValidatedSkill | None
     issues: tuple[Issue, ...]
+    imported: ImportedSkill | None = None
 
     @property
     def ok(self) -> bool:
-        return self.skill is not None and not self.issues
+        return ((self.skill is None) != (self.imported is None)
+                and not self.issues)
 
 
 def _issue(code: str, message: str) -> tuple[Issue, ...]:
@@ -242,11 +283,33 @@ def _validated_registry_skills(value: object) -> tuple[ValidatedSkill, ...] | No
     return tuple(_copy_skill(skill) for skill in state.skills)
 
 
+def _copy_imported(skill: _StoredImported) -> ImportedSkill:
+    """Copie de donnees ; elle ne constitue aucun sceau."""
+
+    return ImportedSkill(*skill)
+
+
+def _imported_registry_skills(
+        value: object) -> tuple[ImportedSkill, ...] | None:
+    """Copies des skills importes, triees par cle canonique.
+
+    None pour un registre non fiable. Jamais melange aux skills valides :
+    le planner lit `_validated_registry_skills`.
+    """
+
+    state = _registry_state(value)
+    if state is None:
+        return None
+    return tuple(_copy_imported(skill) for skill in state.imported)
+
+
 def build_registry(discovery: object) -> RegistryBuildResult:
     """Construit tout le registre, ou rien.
 
     Une decouverte incomplete, une entree non scellee ou une collision rend le
-    resultat invalide. Aucun package n'est choisi arbitrairement.
+    resultat invalide. Aucun package n'est choisi arbitrairement. Seuls les
+    records des racines strictes doivent etre VALID : ceux d'une racine
+    importee restent visibles sans bloquer, ses snapshots sont stockes a part.
     """
 
     if type(discovery) is not DiscoveryReport:
@@ -264,11 +327,14 @@ def build_registry(discovery: object) -> RegistryBuildResult:
             _issue("REGISTRY_INVALID", "decouverte mal formee"),
         )
     skills = _discovery_skills(discovery)
-    if skills is None or type(skills) is not tuple:
+    imported_entry = _discovery_imported(discovery)
+    if (skills is None or type(skills) is not tuple
+            or imported_entry is None):
         return RegistryBuildResult(
             None,
             _issue("REGISTRY_INVALID", "decouverte non emise par le loader"),
         )
+    imported_skills, imported_roots = imported_entry
     for record in discovery.records:
         if (type(record.root_index) is not int or record.root_index < 0
                 or type(record.relative_path) is not str
@@ -277,9 +343,13 @@ def build_registry(discovery: object) -> RegistryBuildResult:
                 or any(type(code) is not str for code in record.error_codes)
                 or (record.skill_id is not None
                     and type(record.skill_id) is not str)
-                or (record.state is SkillState.VALID
+                or (record.state in (SkillState.VALID, SkillState.IMPORTED)
                     and (type(record.skill_id) is not str
-                         or bool(record.error_codes)))):
+                         or bool(record.error_codes)))
+                or (record.state is SkillState.VALID
+                    and record.root_index in imported_roots)
+                or (record.state is SkillState.IMPORTED
+                    and record.root_index not in imported_roots)):
             return RegistryBuildResult(
                 None,
                 _issue("REGISTRY_INVALID", "resultat de package mal forme"),
@@ -293,12 +363,14 @@ def build_registry(discovery: object) -> RegistryBuildResult:
             ),
         )
     if any(record.state is not SkillState.VALID
-           for record in discovery.records):
+           for record in discovery.records
+           if record.root_index not in imported_roots):
         return RegistryBuildResult(
             None,
             _issue("SKILL_INVALID", "package invalide dans la decouverte"),
         )
-    if len(skills) > _MAX_REGISTRY_SKILLS:
+    if (len(skills) > _MAX_REGISTRY_SKILLS
+            or len(imported_skills) > _MAX_REGISTRY_SKILLS):
         return RegistryBuildResult(
             None,
             _issue("REGISTRY_LIMIT", "registre trop grand"),
@@ -351,7 +423,37 @@ def build_registry(discovery: object) -> RegistryBuildResult:
             None,
             _issue("REGISTRY_INVALID", "resultat sans snapshot correspondant"),
         )
-    return RegistryBuildResult(_new_registry(ordered), ())
+
+    imported_records = {
+        (record.relative_path, record.skill_id)
+        for record in discovery.records
+        if record.state is SkillState.IMPORTED
+    }
+    for skill in imported_skills:
+        key = (canonical_skill_id(skill.skill_id)
+               if _is_imported_skill(skill) else None)
+        if (key is None or key != skill.canonical_id
+                or (skill.package_ref, skill.skill_id)
+                not in imported_records):
+            return RegistryBuildResult(
+                None,
+                _issue("REGISTRY_UNVALIDATED", "snapshot importe non emis"),
+            )
+        if key in seen:
+            return RegistryBuildResult(
+                None,
+                _issue("SKILL_DUPLICATE", "identite dupliquee"),
+            )
+        seen.add(key)
+    if len(imported_records) != len(imported_skills):
+        return RegistryBuildResult(
+            None,
+            _issue("REGISTRY_INVALID", "resultat sans snapshot correspondant"),
+        )
+    return RegistryBuildResult(_new_registry(ordered, tuple(sorted(
+        imported_skills,
+        key=lambda skill: (skill.canonical_id, skill.skill_id),
+    ))), ())
 
 
 def list_skills(registry: object) -> RegistryListResult:
@@ -370,7 +472,11 @@ def list_skills(registry: object) -> RegistryListResult:
 
 
 def get_skill(registry: object, skill_id: object) -> RegistryLookupResult:
-    """Recherche par identite canonique, jamais par chemin."""
+    """Recherche par identite canonique, jamais par chemin.
+
+    Le registre valide d'abord, puis les skills importes (rendus dans
+    `imported`, jamais dans `skill`).
+    """
 
     state = _registry_state(registry)
     if state is None:
@@ -385,9 +491,14 @@ def get_skill(registry: object, skill_id: object) -> RegistryLookupResult:
             _issue("SKILL_ID", "identifiant invalide"),
         )
     position = bisect_left(state.keys, key)
-    if position >= len(state.keys) or state.keys[position] != key:
+    if position < len(state.keys) and state.keys[position] == key:
+        return RegistryLookupResult(_copy_skill(state.skills[position]), ())
+    position = bisect_left(state.imported_keys, key)
+    if (position < len(state.imported_keys)
+            and state.imported_keys[position] == key):
         return RegistryLookupResult(
-            None,
-            _issue("SKILL_NOT_FOUND", "skill inconnu"),
-        )
-    return RegistryLookupResult(_copy_skill(state.skills[position]), ())
+            None, (), _copy_imported(state.imported[position]))
+    return RegistryLookupResult(
+        None,
+        _issue("SKILL_NOT_FOUND", "skill inconnu"),
+    )

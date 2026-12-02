@@ -41,6 +41,20 @@ The server selects and exposes. The calling model reads the selected skills
 and decides what to do with them, using its own tools. **The server never
 executes a skill.**
 
+## Optional skill suggestions
+
+Pass a short request in `task` to `phases_agents_plan`. The default shortlist contains up to ten names. With `"suggestion_limit": 20`, the result also contains `skill_choice.candidates` and an instruction inviting the client model to choose up to three, or none. The server ranks words locally. A configured root with `"trust": "imported"` contributes suggestions from native `SKILL.md` files. Only structurally validated skills enter the executable plan.
+
+To build an optional index beside your private roots configuration, run `python -m phases_agents.build_suggestion_index skills-roots.local.json` in the installed environment. Examples in the index are matched to individual skill fingerprints. Restart the server after changing the index.
+
+| Correct skill among the first three | Known requests | Previously unseen requests |
+|---|---:|---:|
+| Original lexical ranking with a local index | 6/15 | 10/20 |
+| Enriched examples, lexical ranking alone | 8/15 | 11/20 |
+| Client model choosing from twenty | 10/15 | 15/20 |
+
+On the unseen requests, the client placed the expected skill first 14 times. In five cases it was absent from all twenty candidates. The 80% target required 16 correct answers. The benchmark took 5.8 seconds and used the equivalent of USD 0.0018 per request with model selection. These figures come from one catalogue with a private example index. The index and evaluation prompts are excluded from the distribution.
+
 ## Architecture
 
 The modules live in `src/phases_agents/`.

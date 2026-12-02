@@ -44,7 +44,7 @@ _OFFICIAL_SCHEMA_META = {
     ),
     "FINDING_SCHEMA.json": ("FINDING_SCHEMA", "0.2.0"),
     "PROJECT_PROFILE_SCHEMA.json": ("PROJECT_PROFILE_SCHEMA", "0.1.0"),
-    "PLAN_B3_SCHEMA.json": ("PLAN_B3_SCHEMA", "1.0.0"),
+    "PLAN_B3_SCHEMA.json": ("PLAN_B3_SCHEMA", "1.1.0"),
     "PROJECT_FACTS_SCHEMA.json": ("PROJECT_FACTS_SCHEMA", "1.0.0"),
     "REPORT_SCHEMA.json": ("REPORT_SCHEMA", "0.1.0"),
     "SKILL_GAP_RULES_SCHEMA.json": (
@@ -2831,6 +2831,20 @@ def validate_b3_plan(plan: object,
                 "skill present dans plusieurs categories",
                 "plan",
             ))
+        # Un importe n'est jamais classe : il ne peut qu'etre suggere.
+        suggested = plan.get("skills_suggested")
+        if isinstance(suggested, list) and any(
+                isinstance(item, dict)
+                and item.get("validation_level") == "IMPORTED"
+                and isinstance(item.get("skill_id"), str)
+                and item["skill_id"].casefold() in canonical_identifiers
+                for item in suggested):
+            issues.append(Issue(
+                "error",
+                "PLAN_IMPORTED_CLASSIFIED",
+                "skill importe classe dans le plan",
+                "plan.skills_suggested",
+            ))
 
     selected = plan.get("skills_selected")
     if isinstance(selected, list):
@@ -3750,6 +3764,9 @@ def _secret_violation(excerpt) -> str | None:
     # exception, aucun skill ne peut documenter sa propre sortie.
     for match in _SYMBOLIC_REF_FIND_RE.finditer(excerpt):
         filenames_fused.add(_WEAK_SEP_RE.sub("", match.group(0)))
+    # Calcule une seule fois : la meme recherche par token rendait le controle
+    # quadratique sur un long texte de hashes dont le label est en fin.
+    has_hash_label = None
 
     for run in _fused_runs(excerpt):
         for token in re.findall(r"[A-Za-z0-9+/=_*-]{%d,}" % _SECRET_MIN_LEN, run):
@@ -3768,8 +3785,11 @@ def _secret_violation(excerpt) -> str | None:
                 continue  # canari documente : correspondance EXACTE uniquement
             if _UUID_RE.fullmatch(probe):
                 continue  # la valeur ENTIERE est un UUID (identifiant, pas secret)
-            if _HASH_EXACT_RE.fullmatch(probe) and _HASH_LABEL_RE.search(excerpt):
-                continue  # hash hex de longueur exacte avec label explicite
+            if _HASH_EXACT_RE.fullmatch(probe):
+                if has_hash_label is None:
+                    has_hash_label = _HASH_LABEL_RE.search(excerpt) is not None
+                if has_hash_label:
+                    continue  # hash hex de longueur exacte avec label explicite
             if re.fullmatch(r"[a-z]{4,}(?:[_-][a-z]{4,}){2,}", probe):
                 # Identifiant redactionnel snake_case/kebab-case entier.
                 # Aucun chiffre, aucun segment court, au moins trois mots :
@@ -3799,6 +3819,51 @@ def redact_sensitive_text(value) -> str:
     if _secret_violation(text) is not None:
         return "<contenu-sensible-masque>"
     return text
+
+
+def redact_sensitive_segments(value) -> str:
+    """Masque seulement les runs fusionnes que la politique signale.
+
+    Decoupe comme `_fused_runs` (fragments separes par `_WEAK_SEP_RE`, la
+    prose coupe la fusion) en gardant les positions. Chaque run maximal de
+    fragments techniques est controle ISOLE : hors contexte, les exceptions
+    (label de hash, nom de fichier) ne peuvent qu'excuser moins, donc on
+    sur-masque. Un run signale est remplace du premier au dernier fragment.
+    Postcondition `_secret_violation(resultat) is None`, sinon repli
+    fail-closed sur le masquage total. Pur, deterministe, lineaire.
+    """
+    text = value if isinstance(value, str) else str(value)
+    if _secret_violation(text) is None:
+        return text
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for separator in _WEAK_SEP_RE.finditer(text):
+        if separator.start() > position:
+            spans.append((position, separator.start()))
+        position = separator.end()
+    if position < len(text):
+        spans.append((position, len(text)))
+    pieces: list[str] = []
+    copied = 0
+    run_start = run_end = None
+    for start, end in spans + [(len(text), len(text))]:
+        prose = start == end or _is_prose_fragment(text[start:end])
+        if not prose:
+            if run_start is None:
+                run_start = start
+            run_end = end
+            continue
+        if run_start is not None:
+            if _secret_violation(text[run_start:run_end]) is not None:
+                pieces.append(text[copied:run_start])
+                pieces.append("<contenu-sensible-masque>")
+                copied = run_end
+            run_start = None
+    pieces.append(text[copied:])
+    result = "".join(pieces)
+    if _secret_violation(result) is not None:
+        return "<contenu-sensible-masque>"
+    return result
 
 
 def _check_secret_masking(excerpt, idx: int, issues: list[Issue]) -> None:

@@ -26,6 +26,8 @@ class SkillState(StrEnum):
     DUPLICATE = "DUPLICATE"
     UNREADABLE = "UNREADABLE"
     TOO_LARGE = "TOO_LARGE"
+    # Racine importee seulement : SKILL.md lu et masque, jamais valide.
+    IMPORTED = "IMPORTED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,22 +282,126 @@ del _validated_skill_capability
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
+class ImportedSkill:
+    """Snapshot d'un `SKILL.md` de racine importee : donnees NON validees.
+
+    Type distinct de `ValidatedSkill` : le registre valide et le planner ne
+    peuvent pas le contenir. Description compactee, contenu en LF, tous deux
+    masques par segment avant emission.
+    """
+
+    skill_id: str
+    canonical_id: str
+    package_ref: str
+    description: str
+    content: str = field(repr=False)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "description": self.description,
+            "skill_id": self.skill_id,
+            "validation_level": "IMPORTED",
+        }
+
+_IMPORTED_DESCRIPTION_MAX = _SCALAR_LIMITS["description"]
+
+
+def _imported_skill_capability():
+    issued: dict[int, weakref.ReferenceType[ImportedSkill]] = {}
+
+    def issue(package_ref: object, public_name: object, name: object,
+              description: object, content: object
+              ) -> tuple[ImportedSkill | None, tuple[str, ...]]:
+        from .validator import redact_sensitive_segments
+
+        if (type(package_ref) is not str or type(public_name) is not str
+                or type(name) is not str or type(description) is not str
+                or type(content) is not str):
+            return None, ("SKILL_SNAPSHOT",)
+        reference = _PACKAGE_REF_RE.fullmatch(package_ref)
+        key = canonical_skill_id(public_name)
+        if (reference is None or key is None
+                or int(reference.group(1)) >= DEFAULT_SKILL_LIMITS.max_roots
+                or reference.group(2) != public_name):
+            return None, ("SKILL_SNAPSHOT",)
+        codes = []
+        if canonical_skill_id(name) != key:
+            codes.append("IMPORT_NAME_MISMATCH")
+        compact = " ".join(description.split())
+        if not compact:
+            codes.append("IMPORT_FRONTMATTER")
+        elif (len(compact) > _IMPORTED_DESCRIPTION_MAX
+              or any(unicodedata.category(char) in {"Cc", "Cf", "Cs"}
+                     for char in compact)):
+            codes.append("IMPORT_METADATA")
+        if codes:
+            return None, tuple(sorted(codes))
+        snapshot = ImportedSkill(
+            skill_id=public_name,
+            canonical_id=key,
+            package_ref=package_ref,
+            description=redact_sensitive_segments(compact),
+            content=redact_sensitive_segments(
+                content.replace("\r\n", "\n").replace("\r", "\n")),
+        )
+        identifier = id(snapshot)
+        issued[identifier] = weakref.ref(
+            snapshot,
+            lambda _reference, key=identifier: issued.pop(key, None),
+        )
+        return snapshot, ()
+
+    def trusted(value: object) -> bool:
+        reference = issued.get(id(value))
+        return type(value) is ImportedSkill and (
+            reference is not None and reference() is value
+        )
+
+    return issue, trusted
+
+
+(_make_imported_skill,
+ _is_imported_skill) = _imported_skill_capability()
+del _imported_skill_capability
+
+
+@dataclass(frozen=True, slots=True)
+class RootIssue:
+    """Probleme non fatal d'une racine importee, exclue de la decouverte."""
+
+    root_index: int
+    codes: tuple[str, ...]
+
+    def to_public(self) -> dict[str, Any]:
+        return {"codes": list(self.codes), "root_index": self.root_index}
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class DiscoveryReport:
-    """Sortie immuable du loader."""
+    """Sortie immuable du loader.
+
+    `root_issues` vaut None sans racine importee selectionnee : la sortie
+    publique reste alors identique a celle d'avant les imports.
+    """
 
     records: tuple[SkillLoadRecord, ...]
     fatal_codes: tuple[str, ...] = ()
+    root_issues: tuple[RootIssue, ...] | None = None
 
     @property
     def complete(self) -> bool:
         return not self.fatal_codes
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        public = {
             "complete": self.complete,
             "fatal_codes": list(self.fatal_codes),
             "records": [record.to_public() for record in self.records],
         }
+        if self.root_issues is not None:
+            public["root_issues"] = [
+                issue.to_public() for issue in self.root_issues]
+        return public
 
 
 def _discovery_capability():
@@ -306,13 +412,20 @@ def _discovery_capability():
         tuple[
             weakref.ReferenceType[DiscoveryReport],
             tuple[ValidatedSkill, ...],
+            tuple[ImportedSkill, ...],
+            frozenset[int],
         ],
     ] = {}
 
     def create(records: tuple[SkillLoadRecord, ...],
                skills: tuple[ValidatedSkill, ...],
-               fatal_codes: tuple[str, ...]) -> DiscoveryReport:
-        report = DiscoveryReport(records, fatal_codes)
+               fatal_codes: tuple[str, ...],
+               *,
+               imported: tuple[ImportedSkill, ...] = (),
+               imported_roots: frozenset[int] = frozenset(),
+               root_issues: tuple[RootIssue, ...] | None = None,
+               ) -> DiscoveryReport:
+        report = DiscoveryReport(records, fatal_codes, root_issues)
         identifier = id(report)
         issued[identifier] = (
             weakref.ref(
@@ -320,19 +433,33 @@ def _discovery_capability():
                 lambda _reference, key=identifier: issued.pop(key, None),
             ),
             skills,
+            tuple(imported),
+            frozenset(imported_roots),
         )
         return report
 
-    def snapshots(value: object) -> tuple[ValidatedSkill, ...] | None:
+    def entry_of(value: object):
         entry = issued.get(id(value))
         if (type(value) is not DiscoveryReport or entry is None
                 or entry[0]() is not value):
             return None
-        return entry[1]
+        return entry
 
-    return create, snapshots
+    def snapshots(value: object) -> tuple[ValidatedSkill, ...] | None:
+        entry = entry_of(value)
+        return None if entry is None else entry[1]
+
+    def imported(value: object
+                 ) -> tuple[tuple[ImportedSkill, ...], frozenset[int]] | None:
+        """Snapshots importes et index des racines importees du rapport."""
+
+        entry = entry_of(value)
+        return None if entry is None else (entry[2], entry[3])
+
+    return create, snapshots, imported
 
 
 (_new_discovery_report,
- _discovery_skills) = _discovery_capability()
+ _discovery_skills,
+ _discovery_imported) = _discovery_capability()
 del _discovery_capability

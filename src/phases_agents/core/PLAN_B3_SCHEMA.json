@@ -1,7 +1,7 @@
 {
   "$schema": "PHASES_SCHEMA_V1",
   "schema_id": "PLAN_B3_SCHEMA",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "object",
   "required": [
     "plan_version",
@@ -199,6 +199,26 @@
                 "OPTIONAL_CAPABILITY_UNAVAILABLE:web"
               ]
             }
+          },
+          "relevance": {
+            "type": "object",
+            "required": [
+              "matched_terms",
+              "score"
+            ],
+            "properties": {
+              "matched_terms": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "score": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false
@@ -226,6 +246,26 @@
                 "PROJECT_TYPE_MISMATCH"
               ]
             }
+          },
+          "relevance": {
+            "type": "object",
+            "required": [
+              "matched_terms",
+              "score"
+            ],
+            "properties": {
+              "matched_terms": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "score": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false
@@ -271,6 +311,26 @@
                 "web"
               ]
             }
+          },
+          "relevance": {
+            "type": "object",
+            "required": [
+              "matched_terms",
+              "score"
+            ],
+            "properties": {
+              "matched_terms": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "score": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false
@@ -390,6 +450,51 @@
           },
           "gate": {
             "type": "integer"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "skills_suggested": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "relevance",
+          "skill_id",
+          "validation_level"
+        ],
+        "properties": {
+          "relevance": {
+            "type": "object",
+            "required": [
+              "matched_terms",
+              "score"
+            ],
+            "properties": {
+              "matched_terms": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "score": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "skill_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "validation_level": {
+            "type": "string",
+            "enum": [
+              "IMPORTED",
+              "STRUCTURALLY_VALIDATED"
+            ]
           }
         },
         "additionalProperties": false

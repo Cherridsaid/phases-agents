@@ -1,0 +1,66 @@
+{
+  "catalogue": {
+    "atlas-latency": "Measure page performance and loading time.",
+    "atlas-search": "Inspect search indexing and organic visibility.",
+    "atlas-captions": "Transcribe audio into captions.",
+    "atlas-layout": "Review contrast and keyboard accessibility.",
+    "atlas-copy": "Edit text for clarity.",
+    "atlas-storage": "Estimate the size of backups."
+  },
+  "demandes": [
+    {
+      "id": "F01",
+      "serie": "F",
+      "texte": "La boutique rame au démarrage.",
+      "acceptes": [
+        "atlas-latency"
+      ]
+    },
+    {
+      "id": "F02",
+      "serie": "F",
+      "texte": "Mes pages restent invisibles sur Google.",
+      "acceptes": [
+        "atlas-search"
+      ]
+    },
+    {
+      "id": "F03",
+      "serie": "F",
+      "texte": "Mettre des sous-titres sur mon enregistrement.",
+      "acceptes": [
+        "atlas-captions"
+      ]
+    },
+    {
+      "id": "F04",
+      "serie": "F",
+      "texte": "I cannot navigate with my keyboard.",
+      "acceptes": [
+        "atlas-layout"
+      ]
+    },
+    {
+      "id": "F05",
+      "serie": "F",
+      "texte": "Measure backup size.",
+      "acceptes": [
+        "atlas-storage"
+      ]
+    },
+    {
+      "id": "F06",
+      "serie": "F",
+      "texte": "Le paragraphe est difficile à lire.",
+      "acceptes": [
+        "atlas-copy"
+      ]
+    },
+    {
+      "id": "F07",
+      "serie": "F",
+      "texte": "Prépare une omelette.",
+      "acceptes": []
+    }
+  ]
+}

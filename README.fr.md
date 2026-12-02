@@ -40,6 +40,20 @@ Le LLM exécute la démarche.
 
 Il utilise alors ses propres outils.
 
+## Suggestions facultatives
+
+Transmettez la demande dans `task` à `phases_agents_plan`. La liste ordinaire compte jusqu’à dix noms. Avec `"suggestion_limit": 20`, la réponse contient aussi `skill_choice.candidates`. Le modèle du client peut en retenir jusqu’à trois. Il peut aussi s’abstenir. Le serveur classe les mots localement. Une racine déclarée avec `"trust": "imported"` fournit des suggestions issues des fichiers `SKILL.md`. Seuls les skills validés structurellement entrent dans le plan exécutable.
+
+Dans l’environnement installé, lancez `python -m phases_agents.build_suggestion_index skills-roots.local.json`. Cette commande crée un index facultatif à côté de la configuration privée. L’empreinte de chaque skill rattache ses exemples à la version lue. Redémarrez le serveur après modification de l’index.
+
+| Skill attendu dans les trois premiers | Demandes connues | Demandes jamais vues |
+|---|---:|---:|
+| Classement lexical initial avec index local | 6/15 | 10/20 |
+| Exemples enrichis, moteur lexical seul | 8/15 | 11/20 |
+| Choix du modèle parmi vingt candidats | 10/15 | 15/20 |
+
+Sur la série cachée, le modèle place quatorze attendus en tête. Cinq attendus manquent parmi les vingt candidats. L’objectif de 80 % exigeait seize réussites. Avec le choix du modèle, la mesure donne 5,8 secondes et 0,0018 USD équivalent par demande. Ces chiffres concernent un catalogue et un index privé. Les demandes d’évaluation et cet index restent privés.
+
 ## Architecture
 
 Les modules vivent dans `src/phases_agents/`.

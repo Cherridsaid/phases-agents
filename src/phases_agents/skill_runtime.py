@@ -38,6 +38,7 @@ if os.name == "nt":
     _WAIT_FOR_SINGLE_OBJECT.restype = wintypes.DWORD
 
 from .registry import SkillRegistry, build_registry
+from .suggestion_index import index_path, read_index
 from .skill_loader import (
     _path_has_reparse_component,
     _valid_root_path,
@@ -54,6 +55,8 @@ _MAX_STATE_NODES = 100_000
 _MAX_STATE_DEPTH = 64
 _MAX_STATE_ENTRIES_PER_DIRECTORY = 10_000
 _MAX_STATE_BYTES = 32 * 1024 * 1024
+# Budget propre de chaque racine importee (empreinte peu profonde).
+_MAX_IMPORTED_STATE_ENTRIES = DEFAULT_SKILL_LIMITS.max_entries_per_root
 _RUNTIME_TOKEN = object()
 
 
@@ -89,12 +92,16 @@ class RuntimeRegistryResult:
         return json.loads(self._discovery_json)
 
 
+_TRUST_LEVELS = ("strict", "imported")
+
+
 @dataclass(frozen=True, slots=True)
 class _ConfiguredRoot:
     root_id: str
     canonical_id: str
     path: str = field(repr=False)
     path_key: str = field(repr=False)
+    trust: str = "strict"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +110,21 @@ class _CacheEntry:
     registry: SkillRegistry
     discovery_json: str
     watchers: tuple[int, ...] = field(repr=False)
+    imported_watchers: tuple[int, ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _Guard:
+    """Surveillance armee avant le premier digest d'une selection."""
+
+    strict_watchers: tuple[int, ...]
+    imported_watchers: tuple[int, ...]
+    strict_digest: str
+    digest: str
+    excluded: dict[int, tuple[str, ...]]
+
+    def close(self) -> None:
+        _close_watchers(self.strict_watchers + self.imported_watchers)
 
 
 @dataclass(slots=True)
@@ -111,6 +133,7 @@ class _RuntimeState:
     config_digest: str
     cache: dict[tuple[str, tuple[str, ...], str], _CacheEntry]
     lock: threading.RLock
+    examples: dict = field(default_factory=dict)
 
 
 class SkillRuntime:
@@ -186,11 +209,14 @@ def _path_key(path: str) -> str | None:
 
 
 def _configured_root(entry: object) -> tuple[_ConfiguredRoot | None, str]:
-    if type(entry) is not dict or set(entry) != {"id", "path"}:
+    if (type(entry) is not dict
+            or not {"id", "path"} <= set(entry) <= {"id", "path", "trust"}):
         return None, "SKILL_ROOT_CONFIG"
     root_id = entry.get("id")
     path = entry.get("path")
-    if type(root_id) is not str or type(path) is not str:
+    trust = entry.get("trust", "strict")
+    if (type(root_id) is not str or type(path) is not str
+            or type(trust) is not str or trust not in _TRUST_LEVELS):
         return None, "SKILL_ROOT_CONFIG"
 
     normalized_id = unicodedata.normalize("NFKC", root_id)
@@ -198,15 +224,18 @@ def _configured_root(entry: object) -> tuple[_ConfiguredRoot | None, str]:
     normalized_path = _valid_root_path(path)
     if canonical_id is None or normalized_path is None:
         return None, "SKILL_ROOT_CONFIG"
-    if (_path_has_reparse_component(normalized_path)
-            or not os.path.isdir(normalized_path)):
-        return None, "SKILL_ROOT_CONFIG"
-    try:
-        root_stat = os.stat(normalized_path, follow_symlinks=False)
-    except (OSError, ValueError):
-        return None, "SKILL_ROOT_CONFIG"
-    if not stat.S_ISDIR(root_stat.st_mode):
-        return None, "SKILL_ROOT_CONFIG"
+    # Une racine importee absente ou dangereuse au demarrage ne bloque pas
+    # la configuration : elle deviendra une entree `root_issues`.
+    if trust == "strict":
+        if (_path_has_reparse_component(normalized_path)
+                or not os.path.isdir(normalized_path)):
+            return None, "SKILL_ROOT_CONFIG"
+        try:
+            root_stat = os.stat(normalized_path, follow_symlinks=False)
+        except (OSError, ValueError):
+            return None, "SKILL_ROOT_CONFIG"
+        if not stat.S_ISDIR(root_stat.st_mode):
+            return None, "SKILL_ROOT_CONFIG"
 
     key = _path_key(normalized_path)
     if key is None:
@@ -217,6 +246,7 @@ def _configured_root(entry: object) -> tuple[_ConfiguredRoot | None, str]:
             canonical_id,
             normalized_path,
             key,
+            trust,
         ),
         "",
     )
@@ -248,6 +278,7 @@ def configure_skill_runtime(entries: object) -> RuntimeBuildResult:
         {
             "id": root.canonical_id,
             "path": root.path_key,
+            "trust": root.trust,
         }
         for root in roots
     ]
@@ -317,7 +348,18 @@ def load_skill_runtime_config(path: object) -> RuntimeBuildResult:
             or set(document) != {"config_version", "roots"}
             or document.get("config_version") != ROOT_CONFIG_VERSION):
         return RuntimeBuildResult(None, ("SKILL_ROOT_CONFIG",))
-    return configure_skill_runtime(document.get("roots"))
+    result = configure_skill_runtime(document.get("roots"))
+    if result.ok:
+        try:
+            _runtime_state(result.runtime).examples = read_index(index_path(filename))
+        except (OSError, ValueError, RecursionError):
+            return RuntimeBuildResult(None, ("SKILL_EXAMPLES_INVALID",))
+    return result
+
+
+def suggestion_examples(runtime):
+    state = _runtime_state(runtime)
+    return state.examples.copy() if state else {}
 
 
 def _selected_roots(
@@ -493,28 +535,140 @@ def _watchers_changed(watchers: tuple[int, ...]) -> bool | None:
     return False
 
 
-def _guarded_state_digest(
-        roots: tuple[_ConfiguredRoot, ...],
-        ) -> tuple[tuple[int, ...] | None, str | None, str | None]:
-    """Arme puis stabilise une vue sans fenêtre avant le premier digest."""
+def _shallow_state_digest(
+        root: _ConfiguredRoot,
+        ) -> tuple[str | None, str | None]:
+    """Empreinte peu profonde d'une racine importee, a budget propre.
 
-    for _attempt in range(3):
-        watchers = _create_watchers(roots)
-        if watchers is None:
-            return None, None, "SKILL_CACHE_STATE"
-        digest, code = _state_digest(roots)
-        if code is not None:
-            _close_watchers(watchers)
-            return None, None, code
-        changed = _watchers_changed(watchers)
-        if changed is None:
-            _close_watchers(watchers)
-            return None, None, "SKILL_CACHE_STATE"
-        if changed:
-            _close_watchers(watchers)
+    Listing de la racine, `lstat` de chaque enfant et de `enfant/SKILL.md`
+    (seul fichier lu par le loader). Un lien ou une erreur d'enfant est
+    enregistre, jamais fatal : le loader en fera un record. Les codes d'echec
+    de la racine sont ceux du loader pour la meme condition.
+    """
+
+    if (_path_has_reparse_component(root.path)
+            or not os.path.isdir(root.path)):
+        return None, "SKILL_ROOT"
+    try:
+        with os.scandir(root.path) as iterator:
+            names = []
+            for index, entry in enumerate(iterator, 1):
+                if index > _MAX_IMPORTED_STATE_ENTRIES:
+                    return None, "SKILL_ROOT_LIMIT"
+                names.append(entry.name)
+    except (OSError, ValueError):
+        return None, "SKILL_DISCOVERY"
+    names.sort(key=lambda value: (
+        unicodedata.normalize("NFKC", value).casefold(),
+        value,
+    ))
+    digest = hashlib.sha256()
+    for name in names:
+        child = os.path.join(root.path, name)
+        for relative, path in ((name, child),
+                               (f"{name}/SKILL.md",
+                                os.path.join(child, "SKILL.md"))):
+            try:
+                info = os.lstat(path)
+                linked = _is_reparse_point(path) or stat.S_ISLNK(info.st_mode)
+                record = [
+                    relative, "l" if linked else "n", info.st_mode,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                    info.st_dev, info.st_ino, info.st_nlink,
+                ]
+            except FileNotFoundError:
+                record, linked = [relative, "absent"], True
+            except (OSError, ValueError):
+                record, linked = [relative, "error"], True
+            digest.update(json.dumps(
+                record,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8") + b"\n")
+            # Ne jamais traverser un enfant lie ou non repertoire.
+            if linked or not stat.S_ISDIR(info.st_mode):
+                break
+    return digest.hexdigest(), None
+
+
+def _selection_state(
+        roots: tuple[_ConfiguredRoot, ...],
+        excluded: dict[int, tuple[str, ...]],
+        ) -> tuple[str | None, str | None, str | None]:
+    """(empreinte stricte, empreinte de selection, code strict).
+
+    Un echec d'empreinte stricte reste global. Une racine importee en echec
+    est ajoutee a ``excluded`` ; son etat entre dans l'empreinte de selection,
+    pour qu'une racine qui revient invalide le cache.
+    """
+
+    strict_digest, code = _state_digest(
+        tuple(root for root in roots if root.trust == "strict"))
+    if code is not None:
+        return None, None, code
+    parts: list = [strict_digest]
+    for index, root in enumerate(roots):
+        if root.trust != "imported":
             continue
-        return watchers, digest, None
-    return None, None, "SKILL_CACHE_UNSTABLE"
+        digest, root_code = _shallow_state_digest(root)
+        if root_code is not None:
+            # Le code de la racine prime sur l'echec de surveillance qu'il
+            # explique (une racine absente ne peut pas etre surveillee).
+            excluded[index] = (root_code,)
+        parts.append([root.canonical_id, digest, list(excluded.get(index, ()))])
+    selection = hashlib.sha256(json.dumps(
+        parts,
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    return strict_digest, selection, None
+
+
+def _guarded_selection(
+        roots: tuple[_ConfiguredRoot, ...],
+        ) -> tuple[_Guard | None, str | None]:
+    """Arme la surveillance puis stabilise l'empreinte, sans fenetre.
+
+    Racines strictes : surveillance armee avant le digest, trois essais,
+    tout echec reste global. Racine importee : surveillance propre ; son
+    echec l'exclut ; un changement relance l'essai, sauf au dernier, ou il
+    invalidera seulement le cache a l'appel suivant.
+    """
+
+    strict = tuple(root for root in roots if root.trust == "strict")
+    for attempt in range(3):
+        strict_watchers = _create_watchers(strict)
+        if strict_watchers is None:
+            return None, "SKILL_CACHE_STATE"
+        imported_watchers: list[int] = []
+        excluded: dict[int, tuple[str, ...]] = {}
+        for index, root in enumerate(roots):
+            if root.trust != "imported":
+                continue
+            handles = _create_watchers((root,))
+            if handles is None:
+                excluded[index] = ("SKILL_CACHE_STATE",)
+            else:
+                imported_watchers.extend(handles)
+        guard = _Guard(strict_watchers, tuple(imported_watchers), "", "",
+                       excluded)
+        strict_digest, digest, code = _selection_state(roots, excluded)
+        if code is not None:
+            guard.close()
+            return None, code
+        changed = _watchers_changed(strict_watchers)
+        if changed is None:
+            guard.close()
+            return None, "SKILL_CACHE_STATE"
+        # Une racine importee instable relance aussi l'essai, mais au dernier
+        # essai elle ne bloque rien : le resultat ne sera pas mis en cache.
+        if changed or (attempt < 2 and _watchers_changed(
+                tuple(imported_watchers)) is not False):
+            guard.close()
+            continue
+        return _Guard(strict_watchers, tuple(imported_watchers),
+                      strict_digest, digest, excluded), None
+    return None, "SKILL_CACHE_UNSTABLE"
 
 
 def _remove_cache_entry(
@@ -523,7 +677,7 @@ def _remove_cache_entry(
         ) -> None:
     entry = state.cache.pop(key, None)
     if entry is not None:
-        _close_watchers(entry.watchers)
+        _close_watchers(entry.watchers + entry.imported_watchers)
 
 
 def _clear_cache(state: _RuntimeState) -> None:
@@ -531,7 +685,7 @@ def _clear_cache(state: _RuntimeState) -> None:
         entries = tuple(state.cache.values())
         state.cache.clear()
     for entry in entries:
-        _close_watchers(entry.watchers)
+        _close_watchers(entry.watchers + entry.imported_watchers)
 
 
 def _discovery_json(discovery) -> str:
@@ -582,7 +736,7 @@ def resolve_skill_registry(
             oldest = next(iter(state.cache))
             _remove_cache_entry(state, oldest)
 
-        guard_watchers, before, guard_code = _guarded_state_digest(roots)
+        guard, guard_code = _guarded_selection(roots)
         if guard_code is not None:
             _remove_cache_entry(state, key)
             return RuntimeRegistryResult(
@@ -594,26 +748,27 @@ def resolve_skill_registry(
         if cached is not None:
             changed = _watchers_changed(cached.watchers)
             if changed is None:
-                _close_watchers(guard_watchers)
+                guard.close()
                 _remove_cache_entry(state, key)
                 return RuntimeRegistryResult(
                     None,
                     ("SKILL_CACHE_STATE",),
                 )
-            if changed:
+            if changed or _watchers_changed(
+                    cached.imported_watchers) is not False:
                 _remove_cache_entry(state, key)
                 cached = None
 
-        guard_changed = _watchers_changed(guard_watchers)
+        guard_changed = _watchers_changed(guard.strict_watchers)
         if guard_changed is None:
-            _close_watchers(guard_watchers)
+            guard.close()
             _remove_cache_entry(state, key)
             return RuntimeRegistryResult(
                 None,
                 ("SKILL_CACHE_STATE",),
             )
         if guard_changed:
-            _close_watchers(guard_watchers)
+            guard.close()
             _remove_cache_entry(state, key)
             return RuntimeRegistryResult(
                 None,
@@ -623,27 +778,43 @@ def resolve_skill_registry(
         if cached is not None:
             changed = _watchers_changed(cached.watchers)
             if changed is None:
-                _close_watchers(guard_watchers)
+                guard.close()
                 _remove_cache_entry(state, key)
                 return RuntimeRegistryResult(
                     None,
                     ("SKILL_CACHE_STATE",),
                 )
-            if not changed and cached.state_digest == before:
-                _close_watchers(guard_watchers)
+            if (not changed and cached.state_digest == guard.digest
+                    and _watchers_changed(guard.imported_watchers) is False
+                    and _watchers_changed(
+                        cached.imported_watchers) is False):
+                guard.close()
                 return RuntimeRegistryResult(
                     cached.registry,
                     _discovery_json=cached.discovery_json,
                 )
             _remove_cache_entry(state, key)
 
-        discovery = discover_skills(
-            [root.path for root in roots],
-            today,
+        imported_roots = [
+            index for index, root in enumerate(roots)
+            if root.trust == "imported"
+        ]
+        discovery = (
+            discover_skills(
+                [root.path for root in roots],
+                today,
+                imported_roots=imported_roots,
+                excluded_roots=guard.excluded,
+            )
+            if imported_roots
+            else discover_skills(
+                [root.path for root in roots],
+                today,
+            )
         )
         public_json = _discovery_json(discovery)
         if not discovery.complete:
-            _close_watchers(guard_watchers)
+            guard.close()
             return RuntimeRegistryResult(
                 None,
                 tuple(sorted(set(discovery.fatal_codes))),
@@ -651,27 +822,32 @@ def resolve_skill_registry(
             )
         built = build_registry(discovery)
         if not built.ok:
-            _close_watchers(guard_watchers)
+            guard.close()
             return RuntimeRegistryResult(
                 None,
                 tuple(sorted({issue.code for issue in built.issues})),
                 public_json,
             )
-        after, state_code = _state_digest(roots)
-        changed = _watchers_changed(guard_watchers)
-        if (state_code is not None or after != before
+        after, state_code = _state_digest(
+            tuple(root for root in roots if root.trust == "strict"))
+        changed = _watchers_changed(guard.strict_watchers)
+        if (state_code is not None or after != guard.strict_digest
                 or changed is not False):
-            _close_watchers(guard_watchers)
+            guard.close()
             return RuntimeRegistryResult(
                 None,
                 ("SKILL_CACHE_UNSTABLE",),
                 public_json,
             )
+        # Une racine importee modifiee pendant la decouverte n'est pas une
+        # erreur : l'entree garde l'empreinte et la surveillance d'AVANT la
+        # decouverte, donc l'appel suivant la reconstruit.
         entry = _CacheEntry(
-            after,
+            guard.digest,
             built.registry,
             public_json,
-            guard_watchers,
+            guard.strict_watchers,
+            guard.imported_watchers,
         )
         state.cache[key] = entry
         return RuntimeRegistryResult(

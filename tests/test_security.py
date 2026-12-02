@@ -1087,16 +1087,9 @@ class TestSec010Detector:
 
 class TestSec012RuntimeEnvironment:
     def test_runtime_imports_are_stdlib_or_local(self):
-        local_modules = {
-            "capabilities", "detector", "planner", "registry", "skill_loader",
-            "profile_facts", "skill_gaps", "skill_runtime", "skill_types",
-            "validator",
-        }
-        for name in (
-                "validator.py", "server.py", "detector.py",
-                "skill_loader.py", "skill_runtime.py",
-                "registry.py", "planner.py"):
-            tree = ast.parse((PKG / name).read_text(encoding="utf-8"))
+        local_modules = {path.stem for path in PKG.glob("*.py")}
+        for path in PKG.glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
             imported = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -1112,10 +1105,8 @@ class TestSec012RuntimeEnvironment:
             "subprocess", "socket", "requests", "urllib",
             "http", "ftplib", "telnetlib",
         }
-        for name in (
-                "validator.py", "server.py", "detector.py",
-                "skill_loader.py", "registry.py", "planner.py"):
-            tree = ast.parse((PKG / name).read_text(encoding="utf-8"))
+        for path in PKG.glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
             imported = {
                 node.names[0].name.split(".", 1)[0]
                 for node in ast.walk(tree)

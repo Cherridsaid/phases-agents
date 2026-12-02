@@ -10,8 +10,20 @@ from typing import Any
 
 from .capabilities import normalize_client_capabilities
 from .profile_facts import PROFILE_FACTS
-from .registry import SkillRegistry, _validated_registry_skills
+from .registry import (
+    SkillRegistry,
+    _imported_registry_skills,
+    _validated_registry_skills,
+)
 from .skill_gaps import load_skill_gap_rules
+from .suggestion_search import suggestions
+from .task_relevance import (
+    Relevance,
+    skill_relevance,
+    task_terms,
+    valid_suggestion_limit,
+    valid_task,
+)
 from .validator import Issue, redact_sensitive_text
 
 
@@ -32,32 +44,69 @@ _PROFILE_TYPES = {
 _PROFILE_LANGUAGES = {"javascript", "python", "rust", "typescript"}
 
 
+def _with_relevance(public: dict[str, Any],
+                    relevance: Relevance | None) -> dict[str, Any]:
+    """Sans tache, aucune cle ajoutee : la sortie reste celle d'avant."""
+
+    if relevance is not None:
+        public["relevance"] = relevance.to_public()
+    return public
+
+
+def _with_suggestions(public: dict[str, Any],
+                      suggested: tuple[SuggestedSkill, ...] | None
+                      ) -> dict[str, Any]:
+    if suggested is not None:
+        public["skills_suggested"] = [
+            item.to_public() for item in suggested
+        ]
+    return public
+
+
+@dataclass(frozen=True, slots=True)
+class SuggestedSkill:
+    """Vue de pertinence : ni un seau de classement, ni une etape."""
+
+    skill_id: str
+    validation_level: str
+    relevance: Relevance
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "relevance": self.relevance.to_public(),
+            "skill_id": self.skill_id,
+            "validation_level": self.validation_level,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class SelectedSkill:
     skill_id: str
     reason_codes: tuple[str, ...]
     position: int
     prerequisites: tuple[str, ...] = ()
+    relevance: Relevance | None = None
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        return _with_relevance({
             "position": self.position,
             "prerequisites": list(self.prerequisites),
             "reason_codes": list(self.reason_codes),
             "skill_id": self.skill_id,
-        }
+        }, self.relevance)
 
 
 @dataclass(frozen=True, slots=True)
 class RejectedSkill:
     skill_id: str
     reason_codes: tuple[str, ...]
+    relevance: Relevance | None = None
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        return _with_relevance({
             "reason_codes": list(self.reason_codes),
             "skill_id": self.skill_id,
-        }
+        }, self.relevance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +131,7 @@ class SkillPlan:
     warnings: tuple[str, ...]
     steps: tuple[PlanStep, ...]
     plan_version: str = PLAN_VERSION
+    skills_suggested: tuple[SuggestedSkill, ...] | None = None
 
     def to_public(self) -> dict[str, Any]:
         profile = {}
@@ -95,7 +145,7 @@ class SkillPlan:
                 profile[key] = list(value)
             else:
                 profile[key] = value
-        return {
+        return _with_suggestions({
             "plan_version": self.plan_version,
             "project_profile": profile,
             "rejected_skills": [
@@ -106,7 +156,7 @@ class SkillPlan:
             ],
             "steps": [step.to_public() for step in self.steps],
             "warnings": list(self.warnings),
-        }
+        }, self.skills_suggested)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,28 +177,30 @@ class B3SelectedSkill:
     required_capabilities: tuple[str, ...]
     optional_capabilities: tuple[str, ...]
     limitations: tuple[str, ...] = ()
+    relevance: Relevance | None = None
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        return _with_relevance({
             "limitations": list(self.limitations),
             "optional_capabilities": list(self.optional_capabilities),
             "position": self.position,
             "reason_codes": list(self.reason_codes),
             "required_capabilities": list(self.required_capabilities),
             "skill_id": self.skill_id,
-        }
+        }, self.relevance)
 
 
 @dataclass(frozen=True, slots=True)
 class B3NotApplicableSkill:
     skill_id: str
     reason_codes: tuple[str, ...]
+    relevance: Relevance | None = None
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        return _with_relevance({
             "reason_codes": list(self.reason_codes),
             "skill_id": self.skill_id,
-        }
+        }, self.relevance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,13 +208,14 @@ class B3BlockedSkill:
     skill_id: str
     reason_codes: tuple[str, ...]
     missing_capabilities: tuple[str, ...]
+    relevance: Relevance | None = None
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        return _with_relevance({
             "missing_capabilities": list(self.missing_capabilities),
             "reason_codes": list(self.reason_codes),
             "skill_id": self.skill_id,
-        }
+        }, self.relevance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,13 +268,14 @@ class B3SkillPlan:
     steps: tuple[B3PlanStep, ...]
     plan_status: str
     plan_version: str = PLAN_VERSION_B3
+    skills_suggested: tuple[SuggestedSkill, ...] | None = None
 
     def to_public(self) -> dict[str, Any]:
         profile = {
             key: list(value) if isinstance(value, tuple) else value
             for key, value in self.project_profile
         }
-        return {
+        return _with_suggestions({
             "client_capabilities": list(self.client_capabilities),
             "plan_status": self.plan_status,
             "plan_version": self.plan_version,
@@ -240,7 +294,7 @@ class B3SkillPlan:
             ],
             "steps": [step.to_public() for step in self.steps],
             "warnings": list(self.warnings),
-        }
+        }, self.skills_suggested)
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +448,39 @@ def _constraints_snapshot(constraints: object):
     }
 
 
+def _task_relevance(registry: object, skills: tuple[object, ...],
+                    task: str | None, examples, suggestion_limit):
+    """Pertinence par cle canonique des stricts, puis `skills_suggested`.
+
+    Sans tache : ni pertinence ni suggestion. Les importes ne servent qu'a
+    la suggestion : ils n'atteignent jamais la boucle de classement, qui ne
+    lit que `_validated_registry_skills`.
+    """
+
+    if task is None:
+        return {}, None
+    terms = task_terms(task)
+    scored = {
+        skill.canonical_id: skill_relevance(
+            terms,
+            skill_id=skill.skill_id,
+            title=skill.title,
+            domain=skill.domain,
+            description=skill.description,
+        )
+        for skill in skills
+    }
+    # Meme etat de registre que `skills`, donc jamais None ici.
+    imported = _imported_registry_skills(registry) or ()
+    documents = [(skill, "STRUCTURALLY_VALIDATED") for skill in skills]
+    documents.extend((skill, "IMPORTED") for skill in imported)
+    return scored, tuple(
+        SuggestedSkill(skill_id, level, relevance)
+        for _key, skill_id, level, relevance in suggestions(
+            task, documents, examples, limit=suggestion_limit)
+    )
+
+
 def _calculate_skill_gaps(
         profile_facts: set[str],
         executable_skills: tuple[object, ...],
@@ -423,8 +510,13 @@ def _calculate_skill_gaps(
 
 
 def build_plan(profile: object, registry: object,
-               constraints: object = None) -> PlanBuildResult:
-    """Selectionne sans executer, puis ordonne par identite canonique."""
+               constraints: object = None,
+               task: str | None = None, *, examples=None, suggestion_limit=10) -> PlanBuildResult:
+    """Selectionne sans executer, puis ordonne par identite canonique.
+
+    `task` ajoute seulement une pertinence lexicale : la selection et
+    l'ordre du plan n'en dependent jamais.
+    """
 
     profile_snapshot, profile_error = _profile_snapshot(profile)
     if profile_error is not None:
@@ -432,6 +524,11 @@ def build_plan(profile: object, registry: object,
     skills = _validated_registry_skills(registry)
     if skills is None:
         return _error("REGISTRY_INVALID", "registre non fiable")
+    if task is not None and not valid_task(task):
+        return _error("TASK_INVALID", "tache invalide", "task")
+    if not valid_suggestion_limit(suggestion_limit, task):
+        return _error("PLAN_INVALID", "limite de suggestions invalide", "suggestion_limit")
+    relevance, suggested = _task_relevance(registry, skills, task, examples, suggestion_limit)
     selection = _constraints_snapshot(constraints)
     if selection is None:
         return _error("PLAN_INVALID", "contraintes invalides")
@@ -478,6 +575,7 @@ def build_plan(profile: object, registry: object,
             rejected.append(RejectedSkill(
                 skill.skill_id,
                 tuple(sorted(reasons)),
+                relevance.get(skill.canonical_id),
             ))
         else:
             match_reasons = ["PROJECT_TYPE_MATCH"]
@@ -498,6 +596,7 @@ def build_plan(profile: object, registry: object,
             skill.skill_id,
             match_reasons,
             position,
+            relevance=relevance.get(skill.canonical_id),
         )
         for position, (skill, match_reasons) in enumerate(selected, 1)
     )
@@ -514,6 +613,7 @@ def build_plan(profile: object, registry: object,
         rejected_skills=tuple(rejected),
         warnings=tuple(sorted(warnings)),
         steps=steps,
+        skills_suggested=suggested,
     )
     public_bytes = json.dumps(
         plan.to_public(),
@@ -532,11 +632,14 @@ def build_plan(profile: object, registry: object,
 def build_b3_plan(
         profile: object,
         registry: object,
-        client_capabilities: object = None) -> B3PlanBuildResult:
+        client_capabilities: object = None,
+        task: str | None = None, *, examples=None, suggestion_limit=10) -> B3PlanBuildResult:
     """Classe chaque skill sans l'executer.
 
     Une capacite non declaree n'est jamais presumee disponible. Une capacite
-    facultative absente reduit seulement la demarche du LLM.
+    facultative absente reduit seulement la demarche du LLM. `task` ajoute
+    seulement une pertinence lexicale : classement, ordre et statut n'en
+    dependent jamais.
     """
 
     profile_snapshot, profile_error = _profile_snapshot(
@@ -548,6 +651,11 @@ def build_b3_plan(
     skills = _validated_registry_skills(registry)
     if skills is None:
         return _b3_error("REGISTRY_INVALID", "registre non fiable")
+    if task is not None and not valid_task(task):
+        return _b3_error("TASK_INVALID", "tache invalide", "task")
+    if not valid_suggestion_limit(suggestion_limit, task):
+        return _b3_error("PLAN_INVALID", "limite de suggestions invalide", "suggestion_limit")
+    relevance, suggested = _task_relevance(registry, skills, task, examples, suggestion_limit)
     capabilities_declared = client_capabilities is not None
     if capabilities_declared:
         normalized_capabilities, capability_error = (
@@ -589,6 +697,7 @@ def build_b3_plan(
                 not_applicable.append(B3NotApplicableSkill(
                     skill.skill_id,
                     ("ACTIVATION_FACT_MISMATCH",),
+                    relevance.get(skill.canonical_id),
                 ))
                 continue
             required = tuple(sorted(skill.requires_capabilities))
@@ -604,6 +713,7 @@ def build_b3_plan(
                         "REQUIRED_CLIENT_CAPABILITY_MISSING",
                     ),
                     missing_capabilities=missing_required,
+                    relevance=relevance.get(skill.canonical_id),
                 ))
                 continue
             # Une capacite interdite presente chez le client bloque le skill.
@@ -649,6 +759,7 @@ def build_b3_plan(
             not_applicable.append(B3NotApplicableSkill(
                 skill.skill_id,
                 ("PROJECT_TYPE_MISMATCH",),
+                relevance.get(skill.canonical_id),
             ))
 
     selected_candidates.sort(key=lambda item: (
@@ -665,6 +776,7 @@ def build_b3_plan(
             required_capabilities=skill.requires_capabilities,
             optional_capabilities=skill.optional_capabilities,
             limitations=limitations,
+            relevance=relevance.get(skill.canonical_id),
         )
         for position, (skill, reasons, limitations)
         in enumerate(selected_candidates, 1)
@@ -722,6 +834,7 @@ def build_b3_plan(
             if blocked or missing
             else "READY"
         ),
+        skills_suggested=suggested,
     )
     public_bytes = json.dumps(
         plan.to_public(),
